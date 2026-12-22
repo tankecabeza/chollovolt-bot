@@ -170,6 +170,36 @@ def intercalar(listas):
     return resultado
 
 
+def normalizar_estado_x(raw):
+    data = json.loads(raw)
+    if isinstance(data, list):
+        data = {"cookies": data, "origins": []}
+    cookies = []
+    for c in data.get("cookies", []):
+        if not c.get("name") or "value" not in c or not c.get("domain"):
+            continue
+        if c["name"] == "auth_multi":
+            continue
+        ss = {"strict": "Strict", "lax": "Lax", "no_restriction": "None", "none": "None"}.get(
+            str(c.get("sameSite", "")).lower(), "Lax"
+        )
+        secure = bool(c.get("secure", True))
+        if ss == "None" and not secure:
+            ss = "Lax"
+        exp = c.get("expires", c.get("expirationDate", -1))
+        cookies.append({
+            "name": c["name"],
+            "value": c["value"],
+            "domain": c["domain"],
+            "path": c.get("path", "/"),
+            "expires": float(exp) if exp is not None else -1,
+            "httpOnly": bool(c.get("httpOnly", False)),
+            "secure": secure,
+            "sameSite": ss,
+        })
+    return {"cookies": cookies, "origins": data.get("origins", [])}
+
+
 async def _filtrar_recursos(route):
     req = route.request
     if req.resource_type in ("image", "media", "font") or any(d in req.url for d in BLOQUEAR_DOMINIOS):
@@ -256,6 +286,19 @@ JS_EXTRAER = """() => {
     }
     return null;
   };
+  const leerPrecioElem = (el) => {
+    if (!el) return null;
+    const off = el.querySelector('.a-offscreen, .aok-offscreen');
+    if (off && txt(off)) return txt(off);
+    const whole = el.querySelector('.a-price-whole');
+    const frac = el.querySelector('.a-price-fraction');
+    if (whole && txt(whole)) {
+      const w = txt(whole).replace(/[.,\\s]+$/, '');
+      const f = frac && txt(frac) ? txt(frac).replace(/\\D/g, '') : '00';
+      return `${w},${f}`;
+    }
+    return null;
+  };
   const img = document.querySelector('#landingImage, #imgBlkFront');
   let imgUrl = null;
   if (img) {
@@ -271,12 +314,20 @@ JS_EXTRAER = """() => {
   let actual = null, antes = null, badge = null, preciosBloque = [];
   if (bloque) {
     actual = primero(['.priceToPay .a-offscreen',
-                      '.a-price:not(.a-text-price) .a-offscreen'], bloque);
+                      '.priceToPay .aok-offscreen',
+                      '.a-price:not(.a-text-price) .a-offscreen',
+                      '.a-price:not(.a-text-price) .aok-offscreen'], bloque)
+          || leerPrecioElem(bloque.querySelector('.priceToPay'))
+          || leerPrecioElem(bloque.querySelector('.a-price:not(.a-text-price)'))
+          || primero(['.aok-offscreen'], bloque);
     antes = primero(['.basisPrice .a-offscreen',
+                     '.basisPrice .aok-offscreen',
                      '.a-price.a-text-price[data-a-strike="true"] .a-offscreen',
-                     '.a-price.a-text-price .a-offscreen'], bloque);
+                     '.a-price.a-text-price[data-a-strike="true"] .aok-offscreen',
+                     '.a-price.a-text-price .a-offscreen',
+                     '.a-price.a-text-price .aok-offscreen'], bloque);
     badge = primero(['.savingsPercentage'], bloque);
-    preciosBloque = [...bloque.querySelectorAll('.a-offscreen')].map(txt);
+    preciosBloque = [...bloque.querySelectorAll('.a-offscreen, .aok-offscreen')].map(txt);
   } else {
     actual = primero(['#priceblock_dealprice', '#priceblock_ourprice']);
     antes = primero(['#listPrice']);
@@ -598,10 +649,12 @@ async def publicar_en_x(context, texto_x, ruta_img):
     page = await context.new_page()
     try:
         print("🌐 Abriendo X...")
-        await page.goto("https://x.com/compose/post", timeout=60000)
+        await page.goto("https://x.com/compose/post", timeout=60000, wait_until="domcontentloaded")
+        await page.wait_for_timeout(3000)
 
-        if "login" in page.url or "i/flow" in page.url:
-            print("::error::La sesión de X ha caducado. Genera un X_STATE nuevo.")
+        if any(s in page.url for s in ("login", "i/flow", "account/access", "suspended", "locked")):
+            print(f"::error::La sesión de X ha caducado o requiere verificación. URL: {page.url}")
+            await page.screenshot(path="error.png", full_page=True)
             return False
 
         for texto in ["Aceptar todas las cookies", "Accept all cookies", "Rechazar cookies no esenciales"]:
@@ -613,7 +666,7 @@ async def publicar_en_x(context, texto_x, ruta_img):
                 pass
 
         editor = page.locator("[data-testid='tweetTextarea_0']").first
-        await editor.wait_for(timeout=30000)
+        await editor.wait_for(timeout=45000)
         await editor.click(force=True)
         await page.keyboard.insert_text(texto_x)
 
@@ -634,14 +687,15 @@ async def publicar_en_x(context, texto_x, ruta_img):
                 await page.keyboard.press("Control+Enter")
 
         try:
-            await editor.wait_for(state="hidden", timeout=8000)
+            await editor.wait_for(state="hidden", timeout=10000)
             print("✅ X: publicado.")
         except Exception:
-            print("::warning::X: no pude confirmar que el compositor se cerrara; revisa el perfil.")
+            print(f"::warning::X: no pude confirmar que el compositor se cerrara (URL: {page.url}); revisa el perfil.")
         return True
 
     except Exception as exc:
         print(f"::warning::Error publicando en X: {exc}")
+        print(f"🔗 URL de X en el momento del fallo: {page.url}")
         try:
             await page.screenshot(path="error.png", full_page=True)
         except Exception:
@@ -796,7 +850,8 @@ async def ejecutar_bot():
     estado_x = None
     if X_STATE:
         try:
-            estado_x = json.loads(X_STATE)
+            estado_x = normalizar_estado_x(X_STATE)
+            print(f"🍪 Cookies de X cargadas: {len(estado_x['cookies'])}")
         except json.JSONDecodeError:
             print("::error::X_STATE no es un JSON válido.")
     x_cfg = estado_x is not None
